@@ -39,7 +39,7 @@ on:
 
 env:
   ENGINE_NAME: opensearch
-  ENGINE_VERSION: "3.8.0"
+  ENGINE_VERSION: "3.10.1"
 
 jobs:
   benchmark:

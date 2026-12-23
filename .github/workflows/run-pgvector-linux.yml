@@ -47,7 +47,7 @@ on:
 
 env:
   ENGINE_NAME: pgvector
-  ENGINE_VERSION: "0.8.2-pg18"
+  ENGINE_VERSION: "1.0.0-pg18"
 
 jobs:
   benchmark:

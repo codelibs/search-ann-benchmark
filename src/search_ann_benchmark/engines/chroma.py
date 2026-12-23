@@ -21,7 +21,7 @@ class ChromaConfig(EngineConfig):
     name: str = "chroma"
     host: str = "localhost"
     port: int = 8008
-    version: str = "1.5.7"
+    version: str = "1.5.9"
     container_name: str = "benchmark_chroma"
 
 
@@ -90,11 +90,13 @@ class ChromaEngine(VectorSearchEngine):
         try:
             collection = self._get_client().create_collection(
                 name=cfg.index_name,
-                metadata={
-                    "hnsw:space": self.normalize_distance(cfg.distance),
-                    "hnsw:construction_ef": cfg.hnsw_ef_construction,
-                    "hnsw:search_ef": cfg.hnsw_ef,
-                    "hnsw:M": cfg.hnsw_m,
+                configuration={
+                    "hnsw": {
+                        "space": self.normalize_distance(cfg.distance),
+                        "ef_construction": cfg.hnsw_ef_construction,
+                        "ef_search": cfg.hnsw_ef,
+                        "max_neighbors": cfg.hnsw_m,
+                    },
                 },
             )
             self._collection = collection
@@ -154,7 +156,7 @@ class ChromaEngine(VectorSearchEngine):
         query: dict[str, Any] = {
             "query_embeddings": query_vector,
             "n_results": top_k,
-            "include": ["distances", "metadatas"],
+            "include": ["distances"],
         }
 
         if filter_query:

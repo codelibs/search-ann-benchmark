@@ -19,10 +19,15 @@ class PgvectorConfig(EngineConfig):
     name: str = "pgvector"
     host: str = "localhost"
     port: int = 5433
-    version: str = "0.8.2-pg18"
+    version: str = "1.0.0-pg18"
     container_name: str = "benchmark_pgvector"
     password: str = "ann!test123"
     dbname: str = "vectordb"
+    # Raised from the PostgreSQL defaults (128MB / 64MB) as pgvector's tuning guide advises:
+    # an HNSW graph that does not fit in maintenance_work_mem is built many times slower.
+    shared_buffers: str = "2GB"
+    maintenance_work_mem: str = "2GB"
+    max_parallel_maintenance_workers: int = 7
 
     @property
     def conninfo(self) -> str:
@@ -46,8 +51,14 @@ class PgvectorEngine(VectorSearchEngine):
             from pgvector.psycopg import register_vector
 
             pg_cfg = self.pg_config
-            self._conn = psycopg.connect(f"dbname={pg_cfg.dbname} {pg_cfg.conninfo}")
-            register_vector(self._conn)
+            # autocommit and session-level settings keep each search to a single round trip
+            conn = psycopg.connect(f"dbname={pg_cfg.dbname} {pg_cfg.conninfo}", autocommit=True)
+            register_vector(conn)
+            conn.execute(f"SET hnsw.ef_search = {self.dataset_config.hnsw_ef}")
+            # pgvector 1.0 defaults to strict_order. relaxed_order gives better recall for filtered
+            # search; unfiltered search does not iterate while LIMIT <= ef_search.
+            conn.execute("SET hnsw.iterative_scan = relaxed_order")
+            self._conn = conn
         return self._conn
 
     def _close_connection(self) -> None:
@@ -67,7 +78,12 @@ class PgvectorEngine(VectorSearchEngine):
             "--name", cfg.container_name,
             "-p", f"{cfg.port}:5432",
             "-e", f"POSTGRES_PASSWORD={cfg.password}",
+            # parallel HNSW index builds allocate maintenance_work_mem in shared memory
+            "--shm-size", cfg.maintenance_work_mem,
             f"pgvector/pgvector:{cfg.version}",
+            "-c", f"shared_buffers={cfg.shared_buffers}",
+            "-c", f"maintenance_work_mem={cfg.maintenance_work_mem}",
+            "-c", f"max_parallel_maintenance_workers={cfg.max_parallel_maintenance_workers}",
         ]
 
     def wait_until_ready(self, timeout: int = 60) -> bool:
@@ -122,7 +138,7 @@ class PgvectorEngine(VectorSearchEngine):
                     page_id integer,
                     rev_id integer,
                     section text,
-                    embedding {vector_type}({cfg.dimension})
+                    embedding {vector_type}({cfg.dimension}) STORAGE PLAIN
                 );
             """)
             print(" [OK]")
@@ -148,6 +164,8 @@ class PgvectorEngine(VectorSearchEngine):
         with psycopg.connect(f"dbname={pg_cfg.dbname} {pg_cfg.conninfo}") as conn:
             conn.execute(create_idx)
             conn.execute(f"CREATE INDEX ON {cfg.index_name} (section);")
+            # Collect planner statistics now rather than whenever autovacuum gets to it
+            conn.execute(f"ANALYZE {cfg.index_name};")
         elapsed = time.perf_counter() - start_time
         print(f"[OK] {elapsed:.2f}s")
 
@@ -190,29 +208,26 @@ class PgvectorEngine(VectorSearchEngine):
         ids: list[int],
     ) -> float:
         import psycopg
-        from io import StringIO
+        from pgvector import HalfVector, Vector
+        from pgvector.psycopg import register_vector
 
         cfg = self.dataset_config
         pg_cfg = self.pg_config
         print(f"Sending {len(ids)} docs... ", end="")
 
-        # Build COPY data in tab-separated format
-        buffer = StringIO()
-        for doc, embedding, doc_id in zip(documents, embeddings, ids):
-            page_id = doc.get("page_id") or "\\N"
-            rev_id = doc.get("rev_id") or "\\N"
-            section = (doc.get("section") or "\\N").replace("\t", " ").replace("\n", " ")
-            # Format embedding as PostgreSQL array literal: [1.0,2.0,3.0]
-            embedding_str = "[" + ",".join(str(v) for v in embedding) + "]"
-            buffer.write(f"{doc_id}\t{page_id}\t{rev_id}\t{section}\t{embedding_str}\n")
-        buffer.seek(0)
+        # binary COPY needs the exact column type
+        vector_type = "halfvec" if cfg.quantization == "halfvec" else "vector"
+        vector_class: type[Vector] | type[HalfVector] = HalfVector if vector_type == "halfvec" else Vector
 
         start_time = time.perf_counter()
         try:
             with psycopg.connect(f"dbname={pg_cfg.dbname} {pg_cfg.conninfo}") as conn:
+                register_vector(conn)
                 with conn.cursor() as cur:
-                    with cur.copy(f"COPY {cfg.index_name} (doc_id, page_id, rev_id, section, embedding) FROM STDIN") as copy:
-                        copy.write(buffer.read())
+                    with cur.copy(f"COPY {cfg.index_name} (doc_id, page_id, rev_id, section, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
+                        copy.set_types(["int4", "int4", "int4", "text", vector_type])
+                        for doc, embedding, doc_id in zip(documents, embeddings, ids):
+                            copy.write_row((doc_id, doc.get("page_id"), doc.get("rev_id"), doc.get("section"), vector_class(embedding)))
                     conn.commit()
                     elapsed = time.perf_counter() - start_time
                     print(f"[OK] {elapsed:.3f}s")
@@ -228,22 +243,21 @@ class PgvectorEngine(VectorSearchEngine):
         top_k: int = 10,
         filter_query: dict[str, Any] | None = None,
     ) -> SearchResult:
+        from pgvector import HalfVector, Vector
+
         cfg = self.dataset_config
 
         distance = self.normalize_distance(cfg.distance)
+        # The query parameter is sent in binary with the same type as the indexed expression
         if cfg.quantization == "halfvec":
             column_name = f"embedding::{cfg.quantization}({cfg.dimension})"
+            query_param: Any = HalfVector(query_vector)
         else:
             column_name = "embedding"
-
-        # Cast query vector to appropriate type for pgvector operators
-        if cfg.quantization == "halfvec":
-            query_cast = f"%s::vector::{cfg.quantization}({cfg.dimension})"
-        else:
-            query_cast = "%s::vector"
+            query_param = Vector(query_vector)
 
         # Build parameterized query to prevent SQL injection
-        params: list[Any] = [query_vector]
+        params: list[Any] = [query_param]
         if filter_query and "section" in filter_query:
             where = "WHERE section = %s"
             params.append(filter_query["section"])
@@ -253,7 +267,7 @@ class PgvectorEngine(VectorSearchEngine):
         query = f"""
             SELECT
                 doc_id,
-                {column_name} {distance} {query_cast} AS distance
+                {column_name} {distance} %b AS distance
             FROM {cfg.index_name}
             {where}
             ORDER BY distance
@@ -262,24 +276,16 @@ class PgvectorEngine(VectorSearchEngine):
 
         start_time = time.perf_counter()
         try:
-            conn = self._get_connection()
-            with conn.cursor() as cur:
-                cur.execute("BEGIN;")
-                cur.execute(f"SET LOCAL hnsw.ef_search = {cfg.hnsw_ef};")
-                if filter_query:
-                    cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order;")
-                cur.execute(query, tuple(params))
-                docs = cur.fetchall()
-                took_ms = (time.perf_counter() - start_time) * 1000
-                cur.execute("COMMIT;")
+            docs = self._get_connection().execute(query, tuple(params)).fetchall()
+            took_ms = (time.perf_counter() - start_time) * 1000
 
-                return SearchResult(
-                    query_id=0,
-                    took_ms=took_ms,
-                    hits=len(docs),
-                    ids=[x[0] for x in docs],
-                    scores=[-x[1] for x in docs],  # Negate for inner product
-                )
+            return SearchResult(
+                query_id=0,
+                took_ms=took_ms,
+                hits=len(docs),
+                ids=[x[0] for x in docs],
+                scores=[-x[1] for x in docs],  # Negate for inner product
+            )
         except Exception as e:
             print(f"[FAIL] {e}")
             return SearchResult(query_id=0, took_ms=-1, hits=-1, ids=[], scores=[])

@@ -1,7 +1,6 @@
 """Command-line interface for search-ann-benchmark."""
 
 import os
-import sys
 from typing import Any
 
 import click
@@ -96,17 +95,9 @@ def run(
     # Get engine class and create instance
     engine_class = get_engine_class(engine)
 
-    # Create engine config with optional version override
-    engine_config = None
+    engine_instance = engine_class(dataset_config)
     if engine_version:
-        # Get the config class from the engine module
-        config_class_name = f"{engine.capitalize()}Config"
-        engine_module = sys.modules[engine_class.__module__]
-        config_class = getattr(engine_module, config_class_name, None)
-        if config_class:
-            engine_config = config_class(version=engine_version)
-
-    engine_instance = engine_class(dataset_config, engine_config)
+        engine_instance.engine_config.version = engine_version
 
     # Run benchmark
     runner = BenchmarkRunner(engine_instance, target)

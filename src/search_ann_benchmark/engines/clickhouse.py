@@ -2,6 +2,7 @@
 
 import json
 import logging
+import struct
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +23,7 @@ class ClickHouseConfig(EngineConfig):
     name: str = "clickhouse"
     host: str = "localhost"
     port: int = 8123
-    version: str = "26.2"
+    version: str = "26.12"
     container_name: str = "benchmark_clickhouse"
     database: str = "default"
 
@@ -138,8 +139,8 @@ class ClickHouseEngine(VectorSearchEngine):
         # Map distance metric to ClickHouse function
         distance_function = self.normalize_distance(cfg.distance)
 
-        # Determine quantization type (bf16 is default in ClickHouse)
-        quantization = "bf16"
+        # ClickHouse quantizes the HNSW graph to bf16 by default, so "none" must ask for f32
+        quantization = "f32"
         if cfg.quantization and cfg.quantization != "none":
             quant_map = {
                 "int8": "i8",
@@ -160,7 +161,7 @@ class ClickHouseEngine(VectorSearchEngine):
                 section String,
                 title String,
                 text String,
-                embedding Array(Float32),
+                embedding Array(Float32) CODEC(NONE),
                 INDEX vec_idx embedding TYPE vector_similarity('hnsw', '{distance_function}', {cfg.dimension}, '{quantization}', {cfg.hnsw_m}, {cfg.hnsw_ef_construction})
             )
             ENGINE = MergeTree()
@@ -283,7 +284,9 @@ class ClickHouseEngine(VectorSearchEngine):
         cfg = self.dataset_config
 
         distance_function = self.normalize_distance(cfg.distance)
-        vector_str = "[" + ",".join(str(v) for v in query_vector) + "]"
+        # Binary reference vector, as recommended by the vector search docs: cheaper to parse than a float literal
+        vector_hex = struct.pack(f"<{len(query_vector)}f", *query_vector).hex()
+        vector_str = f"reinterpret(unhex('{vector_hex}'), 'Array(Float32)')"
 
         # Build WHERE clause for filtering
         where_clause = ""

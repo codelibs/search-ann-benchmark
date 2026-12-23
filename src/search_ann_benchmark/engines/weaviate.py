@@ -22,7 +22,7 @@ class WeaviateConfig(EngineConfig):
     name: str = "weaviate"
     host: str = "localhost"
     port: int = 8091
-    version: str = "1.36.9"
+    version: str = "1.41.3"
     container_name: str = "benchmark_weaviate"
 
 
@@ -139,14 +139,12 @@ class WeaviateEngine(VectorSearchEngine):
     def get_index_info(self) -> dict[str, Any]:
         class_name = self._get_class_name()
         response = requests.post(
-            f"{self.base_url}/v1/graphql",
+            f"{self.base_url}/v1/aggregate/{class_name}",
             headers={"Content-Type": "application/json"},
-            json={"query": f"{{ Aggregate {{ {class_name} {{ meta {{ count }} }} }} }}"},
+            json={},
         )
         if response.status_code == 200:
-            obj = response.json()
-            count = obj.get("data", {}).get("Aggregate", {}).get(class_name, [{}])[0].get("meta", {}).get("count", 0)
-            return {"num_of_docs": count}
+            return {"num_of_docs": response.json().get("count", 0)}
         return {}
 
     def insert_documents(
@@ -200,62 +198,40 @@ class WeaviateEngine(VectorSearchEngine):
     ) -> SearchResult:
         class_name = self._get_class_name()
 
-        where_clause = ""
-        if filter_query:
-            where_clause = filter_query.get("where", "")
-
-        query = f"""{{
-  Get {{
-    {class_name} (
-      limit: {top_k}
-      nearVector: {{
-        vector: {json.dumps(query_vector)}
-      }}
-{where_clause}
-    ) {{
-      doc_id
-      section
-      _additional {{
-        distance
-      }}
-    }}
-  }}
-}}"""
+        # REST Search API (preview, 1.39.8+) instead of the deprecated GraphQL API.
+        # The body is serialized before the timer starts so that the vector encoding is not measured.
+        body = json.dumps({
+            "vector": query_vector,
+            "limit": top_k,
+            "returnProperties": ["doc_id", "section"],
+            "returnMetadata": ["distance"],
+            **(filter_query or {}),
+        })
 
         start_time = time.perf_counter()
         response = self._get_session().post(
-            f"{self.base_url}/v1/graphql",
-            json={"query": query},
+            f"{self.base_url}/v1/search/{class_name}/near-vector",
+            headers={"Content-Type": "application/json"},
+            data=body,
             timeout=10,
         )
         took_ms = (time.perf_counter() - start_time) * 1000
 
         if response.status_code == 200:
-            obj = response.json()
-            results = obj.get("data", {}).get("Get", {}).get(class_name, [])
+            results = response.json().get("results", [])
             return SearchResult(
                 query_id=0,
                 took_ms=took_ms,
                 hits=len(results),
-                ids=[x.get("doc_id") for x in results],
-                scores=[x.get("_additional", {}).get("distance") for x in results],
+                ids=[x.get("properties", {}).get("doc_id") for x in results],
+                scores=[x.get("metadata", {}).get("distance") for x in results],
             )
 
         print(f"[FAIL][{response.status_code}] {response.text}")
         return SearchResult(query_id=0, took_ms=-1, hits=-1, ids=[], scores=[])
 
     def _build_filter_query(self, section: str) -> dict[str, Any]:
-        # Escape quotes to prevent GraphQL injection
-        escaped_section = section.replace("\\", "\\\\").replace('"', '\\"')
-        return {
-            "where": f"""
-      where: {{
-        operator: Equal
-        path: ["section"]
-        valueString: "{escaped_section}"
-      }}
-"""
-        }
+        return {"where": {"operator": "Equal", "path": ["section"], "valueText": section}}
 
     def normalize_distance(self, distance: str) -> str:
         mapping = {

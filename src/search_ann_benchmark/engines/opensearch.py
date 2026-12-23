@@ -23,7 +23,7 @@ class OpenSearchConfig(EngineConfig):
     name: str = "opensearch"
     host: str = "localhost"
     port: int = 9212
-    version: str = "3.8.0"
+    version: str = "3.10.1"
     container_name: str = "benchmark_opensearch"
     heap: str = "2g"
     engine: str = "lucene"  # or "faiss"
@@ -106,8 +106,10 @@ class OpenSearchEngine(VectorSearchEngine):
             f"{self.base_url}/{cfg.index_name}",
             headers={"Content-Type": "application/json"},
             json={
+                # No `_source.excludes` for the vector: k-NN derived source (on by
+                # default) already keeps it out of stored `_source`, and excludes
+                # would store the whole document again in `_recovery_source`.
                 "mappings": {
-                    "_source": {"excludes": ["embedding"]},
                     "properties": {
                         "page_id": {"type": "integer"},
                         "rev_id": {"type": "integer"},
