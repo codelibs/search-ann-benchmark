@@ -39,7 +39,7 @@ on:
 
 env:
   ENGINE_NAME: vald
-  ENGINE_VERSION: "v1.7.17"
+  ENGINE_VERSION: "v1.8.1"
 
 jobs:
   benchmark:

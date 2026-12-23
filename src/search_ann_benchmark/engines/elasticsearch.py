@@ -22,7 +22,7 @@ class ElasticsearchConfig(EngineConfig):
     name: str = "elasticsearch"
     host: str = "localhost"
     port: int = 9211
-    version: str = "9.5.4"
+    version: str = "9.6.0"
     container_name: str = "benchmark_es"
     heap: str = "2g"
 
@@ -151,6 +151,9 @@ class ElasticsearchEngine(VectorSearchEngine):
             # Always set bits explicitly so 9.4's auto oversampling_factor kicks in
             index_options["bits"] = self._get_bbq_disk_bits()
             index_options["default_visit_percentage"] = self._get_bbq_disk_visit_percentage()
+            # 9.6.0 enables auto_calibrate by default, limited to 1-bit, which
+            # silently replaces bits=2/4 when segments are merged (PR #162223).
+            index_options["auto_calibrate"] = False
 
         response = requests.put(
             f"{self.base_url}/{cfg.index_name}",

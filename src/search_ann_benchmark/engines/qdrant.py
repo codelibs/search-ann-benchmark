@@ -22,7 +22,7 @@ class QdrantConfig(EngineConfig):
     name: str = "qdrant"
     host: str = "localhost"
     port: int = 6344
-    version: str = "1.19.0"
+    version: str = "1.21.0"
     container_name: str = "benchmark_qdrant"
 
 
@@ -93,6 +93,8 @@ class QdrantEngine(VectorSearchEngine):
                 "hnsw_config": {
                     "m": cfg.hnsw_m,
                     "ef_construct": cfg.hnsw_ef_construction,
+                    # The default "auto" builds large segments with PiPNN, which ignores ef_construct
+                    "indexing_algorithm": "hnsw",
                 },
             },
         }
@@ -102,7 +104,7 @@ class QdrantEngine(VectorSearchEngine):
                 "scalar": {
                     "type": "int8",
                     "quantile": 0.99,
-                    "always_ram": True,
+                    "memory": "pinned",
                 }
             }
 

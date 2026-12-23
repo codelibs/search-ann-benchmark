@@ -4,8 +4,9 @@ import logging
 import shutil
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 
@@ -23,7 +24,7 @@ class LancedbConfig(EngineConfig):
     name: str = "lancedb"
     host: str = "localhost"
     port: int = 0  # Not used for embedded database
-    version: str = "0.29.2"
+    version: str = "0.42.1"
     container_name: str = ""  # Not used for embedded database
     db_path: str = ".lancedb"
 
@@ -71,6 +72,15 @@ class LanceDBEngine(VectorSearchEngine):
 
     def wait_until_ready(self, timeout: int = 60) -> bool:
         """LanceDB is always ready as an embedded database."""
+        import lancedb
+
+        # The version is only a label here: record what is installed, not what was requested
+        if self.engine_config.version != lancedb.__version__:
+            logger.warning(
+                f"LanceDB {self.engine_config.version} requested, but {lancedb.__version__} is installed; "
+                f"labelling results as {lancedb.__version__}"
+            )
+            self.engine_config.version = lancedb.__version__
         logger.info("LanceDB is an embedded database, no startup required [OK]")
         return True
 
@@ -101,41 +111,29 @@ class LanceDBEngine(VectorSearchEngine):
 
     def _create_vector_index(self) -> None:
         """Create vector index after data insertion for better performance."""
+        from lancedb.index import HnswFlat, HnswSq, IvfPq
+
         cfg = self.dataset_config
-        table = self._get_table()
+        metric = cast(Literal["l2", "cosine", "dot"], self.normalize_distance(cfg.distance))
 
-        # Determine metric type
-        metric = self.normalize_distance(cfg.distance)
-
-        # Determine index type based on quantization
+        index_config: HnswFlat | HnswSq | IvfPq
         if cfg.quantization == "pq":
-            index_type = "IVF_PQ"
-        elif cfg.quantization == "sq" or cfg.quantization == "int8":
-            index_type = "IVF_HNSW_SQ"
+            index_config = IvfPq(distance_type=metric, num_partitions=max(1, cfg.index_size // 8192))
         else:
-            index_type = "IVF_HNSW_SQ"  # Default to HNSW with SQ
-
-        logger.info(f"Creating vector index: type={index_type}, metric={metric}")
-
-        # IVF_HNSW_SQ/PQ benefit from fewer partitions; LanceDB docs recommend ~1
-        # for smaller datasets. More partitions fragment HNSW graphs and hurt quality.
-        if index_type in ("IVF_HNSW_SQ", "IVF_HNSW_PQ"):
-            num_partitions = max(1, cfg.index_size // 500000)
-        else:
-            num_partitions = max(1, cfg.index_size // 8192)
-
-        try:
-            table.create_index(
-                "vector",
-                index_type=index_type,
-                metric=metric,
-                num_partitions=num_partitions,
+            # HNSW indexes benefit from few IVF partitions; more partitions fragment
+            # the HNSW graphs and hurt quality.
+            index_class = HnswSq if cfg.quantization in ("sq", "int8") else HnswFlat
+            index_config = index_class(
+                distance_type=metric,
+                num_partitions=max(1, cfg.index_size // 500000),
                 m=cfg.hnsw_m,
                 ef_construction=cfg.hnsw_ef_construction,
             )
-            logger.info(f"Vector index created [OK]")
-        except Exception as e:
-            logger.warning(f"Failed to create vector index: {e}")
+
+        logger.info(f"Creating vector index: {index_config}")
+        # A failure must abort the run: without an index, search is silently brute force
+        self._get_table().create_index("vector", config=index_config)
+        logger.info("Vector index created [OK]")
 
     def delete_index(self) -> None:
         """Delete the LanceDB table."""
@@ -205,6 +203,15 @@ class LanceDBEngine(VectorSearchEngine):
 
         LanceDB builds indexes after data insertion for optimal performance.
         """
+        from lancedb.index import BTree
+
+        table = self._get_table()
+
+        # Compact the small fragments left behind by batched inserts, and drop the
+        # superseded files right away (kept for 7 days by default) to save disk
+        logger.info("Compacting table...")
+        table.optimize(cleanup_older_than=timedelta(0))
+
         logger.info("Building vector index...")
         start = time.perf_counter()
         self._create_vector_index()
@@ -212,12 +219,8 @@ class LanceDBEngine(VectorSearchEngine):
         logger.info(f"Vector index built in {elapsed:.1f}s")
 
         # Create scalar index for filtering
-        try:
-            table = self._get_table()
-            table.create_scalar_index("section", index_type="BTREE")
-            logger.info("Scalar index on 'section' created [OK]")
-        except Exception as e:
-            logger.debug(f"Scalar index creation skipped: {e}")
+        table.create_index("section", config=BTree())
+        logger.info("Scalar index on 'section' created [OK]")
 
     def search(
         self,
@@ -234,10 +237,10 @@ class LanceDBEngine(VectorSearchEngine):
             query = self._get_table().search(query_vector)
 
             # Set distance metric
-            query = query.metric(self.normalize_distance(cfg.distance))
+            query = query.distance_type(self.normalize_distance(cfg.distance))
 
             # Apply filter if provided
-            # LanceDB 0.29+ uses prefiltering by default, so no fetch multiplier needed
+            # Prefiltering returns top_k matching rows, so no fetch multiplier is needed
             if filter_query:
                 where_clause = filter_query.get("where", "")
                 if where_clause:
@@ -247,9 +250,16 @@ class LanceDBEngine(VectorSearchEngine):
             query = query.ef(cfg.hnsw_ef)
             nprobes = max(1, min(50, cfg.hnsw_ef // 2))
             query = query.nprobes(nprobes)
-            query = query.refine_factor(2)
+            # Re-rank quantized candidates with the raw vectors. HNSW rejects
+            # ef < top_k * refine_factor, so SQ cannot re-rank large pages.
+            if cfg.quantization == "pq" or (
+                cfg.quantization in ("sq", "int8") and 2 * top_k <= cfg.hnsw_ef
+            ):
+                query = query.refine_factor(2)
 
-            results = query.limit(top_k).to_list()
+            # Return ids only, like the other engines; by default every column,
+            # including the raw vector, is materialized
+            results = query.select(["id", "_distance"]).limit(top_k).to_list()
             took_ms = (time.perf_counter() - start_time) * 1000
 
             # Extract results

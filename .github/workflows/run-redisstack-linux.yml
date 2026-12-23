@@ -39,7 +39,7 @@ on:
 
 env:
   ENGINE_NAME: redisstack
-  ENGINE_VERSION: "7.4.0-v8"
+  ENGINE_VERSION: "8.12.2"
 
 jobs:
   benchmark:

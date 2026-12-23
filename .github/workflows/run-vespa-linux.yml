@@ -39,7 +39,7 @@ on:
 
 env:
   ENGINE_NAME: vespa
-  ENGINE_VERSION: "8.738.17"
+  ENGINE_VERSION: "8.804.15"
 
 jobs:
   benchmark:

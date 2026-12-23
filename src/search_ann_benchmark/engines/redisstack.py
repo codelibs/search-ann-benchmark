@@ -1,4 +1,8 @@
-"""Redis Stack vector search engine implementation."""
+"""Redis (Query Engine) vector search engine implementation.
+
+The engine keeps the name "redisstack", but runs the official Redis image: since
+Redis 8 it includes the Query Engine, and redis-stack-server is no longer updated.
+"""
 
 import logging
 import time
@@ -14,17 +18,17 @@ logger = get_logger("engines.redisstack")
 
 @dataclass
 class RedisStackConfig(EngineConfig):
-    """Redis Stack-specific configuration."""
+    """Redis-specific configuration."""
 
     name: str = "redisstack"
     host: str = "localhost"
     port: int = 6379
-    version: str = "7.4.0-v8"
+    version: str = "8.12.2"
     container_name: str = "benchmark_redisstack"
 
 
 class RedisStackEngine(VectorSearchEngine):
-    """Redis Stack vector database implementation using RediSearch."""
+    """Redis vector database implementation using the Query Engine."""
 
     engine_name = "redisstack"
 
@@ -41,6 +45,10 @@ class RedisStackEngine(VectorSearchEngine):
                 host=self.engine_config.host,
                 port=self.engine_config.port,
                 decode_responses=False,
+                # FT.* replies are parsed in their RESP2 shape; redis-py 8 defaults to RESP3
+                protocol=2,
+                # redis-py 8 defaults to 5s plus retries, too short for bulk loads and drops
+                socket_timeout=None,
             )
         return self._client
 
@@ -60,7 +68,10 @@ class RedisStackEngine(VectorSearchEngine):
             "docker", "run", "-d",
             "--name", cfg.container_name,
             "-p", f"{cfg.port}:6379",
-            f"redis/redis-stack-server:{cfg.version}",
+            f"redis:{cfg.version}",
+            "redis-server",
+            # The default 500ms query timeout returns partial results for slow queries
+            "--search-timeout", "0",
         ]
 
     def wait_until_ready(self, timeout: int = 60) -> bool:
@@ -75,6 +86,7 @@ class RedisStackEngine(VectorSearchEngine):
                 client = redis.Redis(
                     host=self.engine_config.host,
                     port=self.engine_config.port,
+                    protocol=2,
                 )
                 if client.ping():
                     # Also check that RediSearch module is loaded
@@ -237,6 +249,8 @@ class RedisStackEngine(VectorSearchEngine):
                 "BLOB", query_bytes,
                 "EF", str(cfg.hnsw_ef),
                 "SORTBY", "__embedding_score",
+                # Without RETURN every hit carries the whole hash, including the raw vector
+                "RETURN", "1", "__embedding_score",
                 "LIMIT", "0", str(top_k),
                 "DIALECT", "2",
             )
@@ -298,9 +312,12 @@ class RedisStackEngine(VectorSearchEngine):
                 key = info[i].decode() if isinstance(info[i], bytes) else info[i]
                 info_dict[key] = info[i + 1]
 
-            # Check indexing status - when indexing is 0, it's complete
+            # "indexing" only covers the initial scan. Query workers also insert vectors
+            # into the HNSW graph in the background; until then they sit in a flat buffer.
+            # The field is absent without workers, where insertion is synchronous.
             indexing = int(info_dict.get("indexing", 0))
-            return indexing == 0
+            buffered = int(client.info("search").get("search_tiered_index_frontend_buffer_size", 0))
+            return indexing == 0 and buffered == 0
         except Exception as e:
             logger.debug(f"Index status check failed: {e}")
             return False
