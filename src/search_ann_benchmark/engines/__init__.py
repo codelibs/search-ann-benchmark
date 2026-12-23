@@ -1,7 +1,7 @@
 """Vector search engine implementations."""
 
 from .chroma import ChromaConfig, ChromaEngine
-from .clickhouse import ClickHouseConfig, ClickHouseEngine, ClickhouseConfig
+from .clickhouse import ClickHouseConfig, ClickHouseEngine
 from .elasticsearch import ElasticsearchConfig, ElasticsearchEngine
 from .lancedb import LanceDBEngine, LancedbConfig
 from .milvus import MilvusConfig, MilvusEngine
@@ -65,7 +65,6 @@ __all__ = [
     "ChromaConfig",
     "ClickHouseEngine",
     "ClickHouseConfig",
-    "ClickhouseConfig",
     "LanceDBEngine",
     "LancedbConfig",
     "RedisStackEngine",

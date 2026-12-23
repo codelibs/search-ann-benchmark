@@ -358,7 +358,3 @@ class ClickHouseEngine(VectorSearchEngine):
             "euclidean": "L2Distance",
         }
         return mapping.get(distance, distance)
-
-
-# Alias for CLI compatibility (cli.py uses engine.capitalize() + "Config")
-ClickhouseConfig = ClickHouseConfig

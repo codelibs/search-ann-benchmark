@@ -273,7 +273,7 @@ class OpenSearchEngine(VectorSearchEngine):
             "k": top_k,
         }
 
-        # Add ef_search for FAISS engine (Lucene ignores this and dynamically uses k)
+        # FAISS takes ef_search per query. Lucene uses max(k, index.knn.algo_param.ef_search), default 100.
         if self.os_config.engine == "faiss":
             knn_params["method_parameters"] = {"ef_search": cfg.hnsw_ef}
 

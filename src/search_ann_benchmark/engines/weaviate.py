@@ -203,7 +203,7 @@ class WeaviateEngine(VectorSearchEngine):
         body = json.dumps({
             "vector": query_vector,
             "limit": top_k,
-            "returnProperties": ["doc_id", "section"],
+            "returnProperties": ["doc_id"],
             "returnMetadata": ["distance"],
             **(filter_query or {}),
         })

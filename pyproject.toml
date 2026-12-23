@@ -23,13 +23,13 @@ dev = [
 # Engine-specific dependencies
 pgvector = [
     "psycopg>=3.1.19",
-    "pgvector>=0.3.0",
+    "pgvector>=0.4.0",
 ]
 chroma = [
     "chromadb>=1.4.0",
 ]
 milvus = [
-    "pymilvus>=2.4.4",
+    "pymilvus>=2.5.0",
 ]
 lancedb = [
     "lancedb>=0.42.1",
@@ -45,9 +45,9 @@ vald = [
 ]
 all = [
     "psycopg>=3.1.19",
-    "pgvector>=0.3.0",
+    "pgvector>=0.4.0",
     "chromadb>=1.4.0",
-    "pymilvus>=2.4.4",
+    "pymilvus>=2.5.0",
     "lancedb>=0.42.1",
     "redis>=5.0.0",
     "vald-client-python>=1.8.1",
